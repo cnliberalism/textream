@@ -228,7 +228,7 @@ struct SpeechScrollView: View {
                 }
             }
             .onChange(of: highlightedCharCount) { _, _ in
-                if isListening && !smoothScroll {
+                if isListening && !smoothScroll && !isUserScrolling {
                     manualOffset = 0
                     recalculateTracking(containerHeight: containerHeight)
                 }
@@ -293,31 +293,31 @@ struct SpeechScrollView: View {
             }
             .overlay(
                 ScrollWheelView(
+                    // CNL: one mouse-wheel notch moves one line of script
+                    lineStep: wheelLineStep,
                     onScroll: { delta in
-                        let canScroll = smoothScroll ? isListening : !isListening
-                        guard canScroll else { return }
+                        // CNL: in word tracking the wheel works any time,
+                        // not only while the mic is paused
+                        let canScroll = smoothScroll ? isListening : true
+                        guard canScroll, !words.isEmpty else { return }
 
-                        // Pause timer when user starts scrolling in smooth mode
-                        if smoothScroll && !isUserScrolling {
+                        if !isUserScrolling {
                             isUserScrolling = true
-                            onManualScroll?(true, 0)
+                            // Pause the timer while scrolling in smooth mode
+                            if smoothScroll {
+                                onManualScroll?(true, 0)
+                            }
                         }
 
-                        let maxY = wordYPositions.values.max() ?? 0
-                        let containerHeight = geo.size.height
-                        let maxUp = containerHeight * 0.5
-                        let maxDown = max(0, maxY - containerHeight * 0.5)
-
+                        let bounds = manualScrollBounds()
                         let newOffset = manualOffset + delta
-                        let upperBound = maxUp
-                        let lowerBound = -maxDown
 
-                        if newOffset > upperBound {
-                            let over = newOffset - upperBound
-                            manualOffset = upperBound + over * 0.2
-                        } else if newOffset < lowerBound {
-                            let over = lowerBound - newOffset
-                            manualOffset = lowerBound - over * 0.2
+                        if newOffset > bounds.upper {
+                            let over = newOffset - bounds.upper
+                            manualOffset = bounds.upper + over * 0.2
+                        } else if newOffset < bounds.lower {
+                            let over = bounds.lower - newOffset
+                            manualOffset = bounds.lower - over * 0.2
                         } else {
                             manualOffset = newOffset
                         }
@@ -332,15 +332,33 @@ struct SpeechScrollView: View {
                             isUserScrolling = false
                             allowsNextBackwardTrackingUpdate = true
                             onManualScroll?(false, newProgress)
+                        } else if !smoothScroll && isUserScrolling {
+                            // CNL: word tracking picks up from the line now at
+                            // the reading line, as if that word were clicked
+                            isUserScrolling = false
+                            guard let targetIndex = wordIndexAtReadingLine() else {
+                                withAnimation(.easeOut(duration: 0.15)) { manualOffset = 0 }
+                                return
+                            }
+                            // Fold the manual offset into the scroll position
+                            // without animating, so nothing jumps
+                            var transaction = Transaction()
+                            transaction.disablesAnimations = true
+                            withTransaction(transaction) {
+                                scrollOffset += manualOffset
+                                manualOffset = 0
+                            }
+                            let targetOffset = charOffset(forWordIndex: targetIndex)
+                            if targetOffset < highlightedCharCount {
+                                allowsNextBackwardTrackingUpdate = true
+                            }
+                            onWordTap?(targetOffset)
+                            repositionTracking(toWordIndex: targetIndex)
                         } else {
-                            let maxY = wordYPositions.values.max() ?? 0
-                            let containerHeight = geo.size.height
-                            let upperBound = containerHeight * 0.5
-                            let lowerBound = -max(0, maxY - containerHeight * 0.5)
-
-                            if manualOffset > upperBound || manualOffset < lowerBound {
+                            let bounds = manualScrollBounds()
+                            if manualOffset > bounds.upper || manualOffset < bounds.lower {
                                 withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                                    manualOffset = min(upperBound, max(lowerBound, manualOffset))
+                                    manualOffset = min(bounds.upper, max(bounds.lower, manualOffset))
                                 }
                             }
                         }
@@ -499,6 +517,58 @@ struct SpeechScrollView: View {
         }
         hasAppliedTrackingTarget = true
         allowsNextBackwardTrackingUpdate = false
+    }
+
+    // MARK: CNL scroll helpers
+
+    private var lineHeight: CGFloat {
+        ceil(font.ascender - font.descender + font.leading)
+    }
+
+    /// Distance one mouse-wheel notch moves the script: one line.
+    private var wheelLineStep: CGFloat {
+        stableLineAdvance ?? lineHeight * 1.15
+    }
+
+    /// Where the line being read sits in the view.
+    private var readingLineY: CGFloat {
+        switch readingPosition {
+        case .centered: return containerHeight * 0.5
+        case .nearTop: return topReadingAnchor
+        }
+    }
+
+    /// How far the manual offset may go: from the first line of the script
+    /// at the reading line to the last. Words far off screen are not laid
+    /// out, so the far end grows as the script scrolls into view.
+    private func manualScrollBounds() -> (lower: CGFloat, upper: CGFloat) {
+        let firstY = wordYPositions[0] ?? lineHeight * 0.5
+        let lastY = wordYPositions[words.count - 1]
+            ?? ((wordYPositions.values.max() ?? 0) + containerHeight)
+        let upper = readingLineY - firstY - scrollOffset
+        let lower = readingLineY - lastY - scrollOffset
+        return (lower: min(lower, upper), upper: max(lower, upper))
+    }
+
+    /// The first word on the line closest to the reading line.
+    private func wordIndexAtReadingLine() -> Int? {
+        let targetY = readingLineY - (scrollOffset + manualOffset)
+        guard let nearest = wordYPositions.min(by: {
+            abs($0.value - targetY) < abs($1.value - targetY)
+        }) else { return nil }
+        let lineY = nearest.value
+        return wordYPositions
+            .filter { abs($0.value - lineY) <= 0.5 }
+            .keys
+            .min()
+    }
+
+    private func charOffset(forWordIndex index: Int) -> Int {
+        var offset = 0
+        for word in words.prefix(max(0, index)) {
+            offset += word.count + 1
+        }
+        return offset
     }
 
     private func wordIndex(at charOffset: Int) -> Int {
@@ -950,28 +1020,34 @@ struct AudioWaveformView: View {
 // MARK: - Scroll Wheel Handler
 
 struct ScrollWheelView: NSViewRepresentable {
+    /// Points to move per line for a mouse wheel (trackpads send points).
+    var lineStep: CGFloat = 10
     var onScroll: (CGFloat) -> Void
     var onScrollEnd: (() -> Void)?
 
-    init(onScroll: @escaping (CGFloat) -> Void, onScrollEnd: (() -> Void)? = nil) {
+    init(lineStep: CGFloat = 10, onScroll: @escaping (CGFloat) -> Void, onScrollEnd: (() -> Void)? = nil) {
+        self.lineStep = lineStep
         self.onScroll = onScroll
         self.onScrollEnd = onScrollEnd
     }
 
     func makeNSView(context: Context) -> ScrollWheelNSView {
         let view = ScrollWheelNSView()
+        view.lineStep = lineStep
         view.onScroll = onScroll
         view.onScrollEnd = onScrollEnd
         return view
     }
 
     func updateNSView(_ nsView: ScrollWheelNSView, context: Context) {
+        nsView.lineStep = lineStep
         nsView.onScroll = onScroll
         nsView.onScrollEnd = onScrollEnd
     }
 }
 
 class ScrollWheelNSView: NSView {
+    var lineStep: CGFloat = 10
     var onScroll: ((CGFloat) -> Void)?
     var onScrollEnd: (() -> Void)?
     private var scrollMonitor: Any?
@@ -984,19 +1060,28 @@ class ScrollWheelNSView: NSView {
                 // Only handle if event is in our window
                 if event.window == window {
                     let delta = event.scrollingDeltaY
-                    let scaled = event.hasPreciseScrollingDeltas ? delta : delta * 10
+                    let scaled = event.hasPreciseScrollingDeltas ? delta : delta * self.lineStep
                     self.onScroll?(scaled)
 
-                    if event.phase == .ended || event.momentumPhase == .ended {
-                        self.onScrollEnd?()
-                    }
+                    // CNL: a mouse wheel sends no "ended" phase, so treat a
+                    // short pause in scrolling as the end. This also waits out
+                    // trackpad momentum before settling.
+                    NSObject.cancelPreviousPerformRequests(
+                        withTarget: self, selector: #selector(self.fireScrollEnd), object: nil
+                    )
+                    self.perform(#selector(self.fireScrollEnd), with: nil, afterDelay: 0.35)
                 }
                 return event
             }
         }
     }
 
+    @objc private func fireScrollEnd() {
+        onScrollEnd?()
+    }
+
     override func removeFromSuperview() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self)
         if let monitor = scrollMonitor {
             NSEvent.removeMonitor(monitor)
             scrollMonitor = nil
